@@ -63,9 +63,9 @@ def eval_clean_locked_gate(
     *,
     use_smooth: bool = False,
     dz_enter: float = 0.007,
-    dz_exit: float = 0.011,
+    dz_exit: float = 0.009,
     inl_enter: float = 0.62,
-    inl_exit: float = 0.56,
+    inl_exit: float = 0.59,
 ) -> tuple[bool, float]:
     """Evaluate clean_locked with legacy 8 mm cliff OR smooth hysteretic gate (zero jitter flips)."""
     if not use_smooth:
@@ -182,6 +182,8 @@ class V15Config:
     use_schur_unflip_funnel: bool = False  # Default OFF per kill-switch until funnel criterion passes
     use_cow_transactions: bool = False
     delta_post_m: Optional[float] = 0.018
+    use_motion_prior: bool = False
+    wide_motion_gates: bool = False
 
 
 class BayesSurfelV15Tracker:
@@ -302,6 +304,12 @@ class BayesSurfelV15Tracker:
         self.async_roma_surface_rejects: List[int] = [0] * self.K_obj
         self._ver_ring: List[List[dict]] = [[] for _ in range(self.K_obj)]
         self._bg_epoch: List[int] = [0] * self.K_obj
+        self._R_step_prev: torch.Tensor = torch.zeros((self.K_obj, 9), device=device, dtype=torch.float32)
+        self._t_step_prev: torch.Tensor = torch.zeros((self.K_obj, 3), device=device, dtype=torch.float32)
+        self._R_step_prev2: torch.Tensor = torch.zeros((self.K_obj, 9), device=device, dtype=torch.float32)
+        self._t_step_prev2: torch.Tensor = torch.zeros((self.K_obj, 3), device=device, dtype=torch.float32)
+        self._step_prev_cnt: List[int] = [0] * self.K_obj
+        self._step_dt_mag: List[float] = [0.0] * self.K_obj
         self.verifier_accepts: List[int] = [0] * self.K_obj
         self.verifier_rejects: List[int] = [0] * self.K_obj
         self._ablation_spec = ABLATION_PRESETS.get(self.cfg.ablation_mode, ABLATION_PRESETS["A0"])
@@ -617,6 +625,8 @@ class BayesSurfelV15Tracker:
             self._bg_jobs.pop(m, None)
             self._bg_results.pop(m, None)
         self._ver_ring[m].clear()
+        self._step_prev_cnt[m] = 0
+        self._step_dt_mag[m] = 0.0
         self.gammas[m] = 1.0
         self.tracked_frames[m] = 0
         self.sym_evidence[m] = 0.0
@@ -832,7 +842,11 @@ class BayesSurfelV15Tracker:
         for it in range(n_iters):
             if it == 0 or it == 4:
                 self._bin_and_estep(d_t, stream)
-            dist_gate = 0.028 if it < 3 else 0.016
+            if self.cfg.wide_motion_gates and it < 3:
+                v_max = max(self._step_dt_mag) if self._step_dt_mag else 0.0
+                dist_gate = float(min(0.065, max(0.028, 2.2 * v_max)))
+            else:
+                dist_gate = 0.028 if it < 3 else 0.016
             self.cuda.launch(
                 self.cuda.k_mstep, (self.K_obj, 1, 1), (256, 1, 1),
                 [self.mu, self.n_obj, self.tau, self.log_odds, self.active,
@@ -1470,7 +1484,7 @@ class BayesSurfelV15Tracker:
                 d_ang_a = rot_geodesic_deg(R_a, R_cur)
                 d_tr_a = float(torch.linalg.norm(t_a - t_cur).item())
                 large_turn = False
-                if (d_ang_a >= 42 and d_tr_a < .04 and mask_is_fresh[m] and fid-res["frame_idx"] <= 2):
+                if (d_ang_a >= 42 and d_tr_a < .048 and (mask_ts[m] is not None) and (fid - res["frame_idx"]) <= 4):
                     rows = self._score_hypotheses_gpu(m,[R_cur,R_a],[t_cur,t_a],d_t,
                                                       obs_mask_m=self.obs_mask_bufs[cur_s][m])
                     large_turn = consistent_large_rotation(res, rows, self._calc_inl_r)
@@ -1503,6 +1517,11 @@ class BayesSurfelV15Tracker:
                             self.w_anc[m, 0] = (1400.0 if d_ang_a < 6.0 else 2400.0) * w_scale
                             self.w_anc[m, 1] = (6500.0 if d_ang_a < 6.0 else 10000.0) * w_scale
                             anchor_objs.append(m)
+                            if d_ang_a >= 22.0 or d_tr_a >= 0.025:
+                                self.R_last_locked[m].copy_(self.R_all[m])
+                                self.t_last_locked[m].copy_(self.t_all[m])
+                                self._ver_ring[m].clear()
+                                self._step_prev_cnt[m] = 0
                             self.roma_anchors[m] += 1
                             self.roma_miss_streak[m] = 0
                             self.sym_evidence[m] = 0.0
@@ -1533,6 +1552,49 @@ class BayesSurfelV15Tracker:
                 pending_relocs[m] = res["hypos"]
             elif rk in ("reloc", "reloc_miss"):
                 self.scheduler.on_rescue_result(m,False)
+
+        # 3.5. Score-guarded damped SE(3) motion prior (general velocity-driven; zero dataset branches)
+        if any_tracking and self.cfg.use_motion_prior:
+            for m in range(self.K_obj):
+                if (not self.initialized[m]) or (m in skip_set) or self.state[m] == "LOST":
+                    continue
+                if self._step_prev_cnt[m] < 2:
+                    continue
+                R_cur_p = self.R_all[m].view(3, 3)
+                t_cur_p = self.t_all[m]
+                R_p1 = self._R_step_prev[m].view(3, 3)
+                t_p1 = self._t_step_prev[m]
+                R_p2 = self._R_step_prev2[m].view(3, 3)
+                t_p2 = self._t_step_prev2[m]
+                dt_vec = t_p1 - t_p2
+                dt_mag = float(torch.linalg.norm(dt_vec).item())
+                self._step_dt_mag[m] = dt_mag
+                if dt_mag < 0.010:
+                    continue
+                # Translation-only damped constant-velocity prior (NO rotation transfer to avoid flip kicks!)
+                step_s075 = min(0.08, 0.75 * dt_mag) / max(1e-8, dt_mag)
+                step_s100 = min(0.10, 1.00 * dt_mag) / max(1e-8, dt_mag)
+                t_cv075 = t_cur_p + dt_vec * step_s075
+                t_cv100 = t_cur_p + dt_vec * step_s100
+                obs_m_p = self.obs_mask_bufs[cur_s][m] if mask_ts[m] is not None else None
+                sc_trio = self._score_hypotheses_gpu(
+                    m, [R_cur_p, R_cur_p, R_cur_p], [t_cur_p, t_cv075, t_cv100], d_t, obs_mask_m=obs_m_p
+                )
+                def _ev_row(rw):
+                    nv, nt, oc, _bg, dz, _cz, _lz, mc = [float(x) for x in rw]
+                    return nt, dz, self._calc_inl_r(nv, nt, oc, mc)
+                nt0, dz0, inl0 = _ev_row(sc_trio[0])
+                best_i, best_sc = 0, (inl0 - 8.0 * dz0)
+                best_t = t_cur_p
+                for ci, tc in ((1, t_cv075), (2, t_cv100)):
+                    ntc, dzc, inlc = _ev_row(sc_trio[ci])
+                    scc = inlc - 8.0 * dzc
+                    if ntc >= 18.0 and inlc >= 0.40 and scc > best_sc and (
+                        (dzc + 0.0020 < dz0) or (inlc > inl0 + 0.06) or (nt0 < 20.0 and ntc >= 28.0)
+                    ):
+                        best_i, best_sc, best_t = ci, scc, tc
+                if best_i > 0:
+                    self.t_all[m].copy_(best_t.reshape(3))
 
         # 4. 100%-GPU Multi-Object 3-Level Sparse PyrLK (ALL K objects in 0.09 ms, ZERO D2H sync!)
         stream = torch.cuda.current_stream().cuda_stream
@@ -1939,7 +2001,7 @@ class BayesSurfelV15Tracker:
                 self._prev_clean_locked[m] = clean_locked
                 do_flip_try = (
                     (self.roma_miss_streak[m] >= 4 and self.roma_miss_streak[m] % 4 == 0)
-                    if clean_locked
+                    if (clean_locked and inl_r >= 0.72)
                     else (self.roma_miss_streak[m] >= 2 and self.roma_miss_streak[m] % 2 == 0)
                 )
                 try_90_rolls = (self.roma_miss_streak[m] >= 6) or (inl_r < 0.50)
@@ -2040,7 +2102,7 @@ class BayesSurfelV15Tracker:
                             if not soft_fuse:
                                 self.R_all[m].copy_(R_rm.reshape(9))
                                 self.t_all[m].copy_(t_rm.reshape(3))
-                            self.w_anc.zero_()
+                            self.w_anc[m].zero_()
                             self.R_anc[m].copy_(R_rm.reshape(9))
                             self.t_anc[m].copy_(t_rm.reshape(3))
                             w_scale = min(3.0, float(n_rm) / 42.0)
@@ -2254,6 +2316,18 @@ class BayesSurfelV15Tracker:
                 sam_triggered, _, _ = self.sam_mgr.maybe_trigger_gpu(
                     fid, self.bufs["rgb_f"], d_t, self.last_health, sync_inline=False, depth_bounds=self._depth_bounds,
                 )
+
+        # Record healthy per-step poses (t-2, t-1) for next frame's score-guarded SE(3) motion prior
+        for m in range(self.K_obj):
+            if self.initialized[m] and (m not in skip_set) and self.state[m] == "LOCKED" and self.last_health[m].get("inlier_ratio", 0.0) >= 0.45:
+                if self._step_prev_cnt[m] >= 1:
+                    self._R_step_prev2[m].copy_(self._R_step_prev[m])
+                    self._t_step_prev2[m].copy_(self._t_step_prev[m])
+                self._R_step_prev[m].copy_(self.R_all[m])
+                self._t_step_prev[m].copy_(self.t_all[m])
+                self._step_prev_cnt[m] = min(2, self._step_prev_cnt[m] + 1)
+            else:
+                self._step_prev_cnt[m] = 0
 
         # Flip double-buffer slot for next frame's GPU PyrLK
         self._has_prev = True
