@@ -1,0 +1,36 @@
+# Symlinked external resources (datasets, weights, third-party repos, xfeat_fast)
+datasets
+weights
+third_party
+bayessurfel/xfeat_fast
+
+# Python / build / test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+
+# Outputs, logs, media, checkpoints, arrays
+results/
+*.mp4
+*.avi
+*.mkv
+*.pth
+*.pt
+*.npz
+*.npy
+*.ckpt
+*.onnx
+*.engine
+*.log
+
+# OS / editor
+.DS_Store
+*.swp

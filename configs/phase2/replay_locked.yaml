@@ -1,0 +1,21 @@
+# Phase-2 Sprint 1 (WP-0 + WP-1) locked replay configuration
+base_commit: 71ad694
+seed: 42
+max_surfels: 4096
+tile_size_px: 16
+max_surfel_radius_px: 28
+csr_max_entries_factor: 25
+pudding_seq: datasets/YCBMultiTrack/YCBMultiTrack-Real/008_pudding_box
+b_hard_seq: datasets/YCBMultiTrack/YCBMultiTrack-Real/005_tomato_soup_can_008_pudding_box_hard
+ymt_models_dir: datasets/YCBMultiTrack/YCBMultiTrack-Models
+eoat_dir: datasets/YCBInEOAT
+budgets:
+  max_gpu_hours: 2.5
+  max_incremental_disk_gib: 0.75
+  max_tracked_repo_mib: 100
+wp1_gates:
+  pudding_200f_isolated_reps: 10
+  pudding_1316f_isolated_reps: 3
+  b_hard_isolated_reps: 3
+  tile_estep_p95_ms_k3: 1.0
+  tile_occupancy_tests: [0, 1, 7, 31, 32, 33, 127, 128, 129, 255, 256, 320, 512, 1024, 2048, 4096]

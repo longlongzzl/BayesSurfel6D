@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bayessurfel6d"
+version = "0.1.0"
+description = "BayesSurfel-6D: Probabilistic Surfel-Based 6-DoF Object Tracking, Relocalization, and Multi-View Geometric Verification"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "torch>=2.4",
+]
+dev = [
+    "pytest>=7.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["bayessurfel*", "bayessurfel_v15*", "metric_init*"]
+
+[tool.pytest.ini_options]
+testpaths = ["benchmarks", "tests"]
+pythonpath = ["."]
+addopts = "-q"
