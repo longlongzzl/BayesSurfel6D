@@ -1,5 +1,5 @@
 # Symlinked external resources (datasets, weights, third-party repos, xfeat_fast)
-datasets
+/datasets
 weights
 third_party
 bayessurfel/xfeat_fast

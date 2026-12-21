@@ -200,8 +200,10 @@ class DynamicMultiObjectScheduler:
         else:
             # For K>=4: include due objects + piggyback objects within margin; skip truly calm objects not yet due!
             chosen = []
+            max_wait = max(eff_calm_s, self.cfg.sam_base_stride * 2)
             for m in active_ids:
-                if deadlines[m] <= self.cfg.sam_piggyback_margin:
+                age_m = int(frame_id) - self.last_sam_frame[m]
+                if self._force_sam[m] or deadlines[m] <= self.cfg.sam_piggyback_margin or age_m >= max_wait:
                     chosen.append(m)
                 elif calm_flags[m]:
                     self.sam_calm_skips_per_obj[m] += 1

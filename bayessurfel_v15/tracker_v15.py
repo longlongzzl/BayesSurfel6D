@@ -181,7 +181,7 @@ class V15Config:
     use_roma_surface_disp_gate: bool = False
     use_schur_unflip_funnel: bool = False  # Default OFF per kill-switch until funnel criterion passes
     use_cow_transactions: bool = False
-    delta_post_m: float = 0.003
+    delta_post_m: Optional[float] = 0.018
 
 
 class BayesSurfelV15Tracker:
@@ -296,6 +296,12 @@ class BayesSurfelV15Tracker:
         self._prev_clean_locked: List[bool] = [False] * self.K_obj
         self._cow_tx: List[Optional[MapTransactionManager]] = [None] * self.K_obj
         self.verifier_calls: List[int] = [0] * self.K_obj
+        self.verifier_kappa_finite: List[int] = [0] * self.K_obj
+        self.verifier_post_rejects: List[int] = [0] * self.K_obj
+        self.async_stale_epoch_drops: List[int] = [0] * self.K_obj
+        self.async_roma_surface_rejects: List[int] = [0] * self.K_obj
+        self._ver_ring: List[List[dict]] = [[] for _ in range(self.K_obj)]
+        self._bg_epoch: List[int] = [0] * self.K_obj
         self.verifier_accepts: List[int] = [0] * self.K_obj
         self.verifier_rejects: List[int] = [0] * self.K_obj
         self._ablation_spec = ABLATION_PRESETS.get(self.cfg.ablation_mode, ABLATION_PRESETS["A0"])
@@ -606,6 +612,11 @@ class BayesSurfelV15Tracker:
         self.initialized[m] = True
         self.state[m] = "LOCKED"
         self.lost_streak[m] = 0
+        with self._bg_lock:
+            self._bg_epoch[m] += 1
+            self._bg_jobs.pop(m, None)
+            self._bg_results.pop(m, None)
+        self._ver_ring[m].clear()
         self.gammas[m] = 1.0
         self.tracked_frames[m] = 0
         self.sym_evidence[m] = 0.0
@@ -1184,8 +1195,12 @@ class BayesSurfelV15Tracker:
                             d_ang = rot_geodesic_deg(R_rm, R_req)
                             d_tr = float(torch.linalg.norm(t_rm - t_req).item())
                             # Tight loop-closed KF commit directly on background stream (0 ms foreground stall!)
+                            job_epoch = int(job.get("epoch", 0))
+                            with self._bg_lock:
+                                epoch_ok = (job_epoch == self._bg_epoch[m])
                             if (
-                                mint_pack is not None
+                                epoch_ok
+                                and mint_pack is not None
                                 and d_ang <= 16.0 and d_tr <= 0.026
                                 and n_rm >= 55 and cert_rm >= 0.12
                             ):
@@ -1196,15 +1211,21 @@ class BayesSurfelV15Tracker:
                                 )
                             self._bg_stream.synchronize()
                             with self._bg_lock:
-                                self._bg_results[m] = seal({
-                                    "kind": "roma_pgo", "frame_idx": job["frame_idx"],
-                                    "R": R_rm.clone(), "t": t_rm.clone(),
-                                    "n_rm": int(n_rm), "cert_rm": float(cert_rm),
-                                    "R_req": R_req.clone(), "t_req": t_req.clone(),
-                                }, self.device)
+                                if job_epoch == self._bg_epoch[m]:
+                                    self._bg_results[m] = seal({
+                                        "kind": "roma_pgo", "frame_idx": job["frame_idx"],
+                                        "epoch": job_epoch,
+                                        "R": R_rm.clone(), "t": t_rm.clone(),
+                                        "n_rm": int(n_rm), "cert_rm": float(cert_rm),
+                                        "R_req": R_req.clone(), "t_req": t_req.clone(),
+                                    }, self.device)
                         else:
+                            job_epoch = int(job.get("epoch", 0))
+                            with self._bg_lock:
+                                epoch_ok = (job_epoch == self._bg_epoch[m])
                             if (
-                                R_rm is None
+                                epoch_ok
+                                and R_rm is None
                                 and job.get("allow_direct_mint", False)
                                 and enc_pack is not None
                                 and mask_t is not None
@@ -1216,7 +1237,8 @@ class BayesSurfelV15Tracker:
                                 )
                             self._bg_stream.synchronize()
                             with self._bg_lock:
-                                self._bg_results[m] = seal({"kind": "roma_miss", "frame_idx": job["frame_idx"]}, self.device)
+                                if job_epoch == self._bg_epoch[m]:
+                                    self._bg_results[m] = seal({"kind": "roma_miss", "frame_idx": job["frame_idx"], "epoch": job_epoch}, self.device)
                     elif job["kind"] == "anchor":
                         R_a, t_a, n_inl = self.kf_banks[m].query_xfeat_anchor(
                             rgb_t, d_t, mask_t, bbox, job["R"], self.xfeat, top_k_kfs=3,
@@ -1225,11 +1247,13 @@ class BayesSurfelV15Tracker:
                         if R_a is not None and n_inl >= 14:
                             self._bg_stream.synchronize()
                             with self._bg_lock:
-                                self._bg_results[m] = seal({
-                                    "kind": "anchor", "frame_idx": job["frame_idx"],
-                                    "R": R_a.clone(), "t": t_a.clone(), "n_inl": n_inl,
-                                    "R_req": job["R"].clone(), "t_req": job["t"].clone(),
-                                }, self.device)
+                                if int(job.get("epoch", 0)) == self._bg_epoch[m]:
+                                    self._bg_results[m] = seal({
+                                        "kind": "anchor", "frame_idx": job["frame_idx"],
+                                        "epoch": int(job.get("epoch", 0)),
+                                        "R": R_a.clone(), "t": t_a.clone(), "n_inl": n_inl,
+                                        "R_req": job["R"].clone(), "t_req": job["t"].clone(),
+                                    }, self.device)
                     elif job["kind"] == "reloc":
                         hypos = self.kf_banks[m].relocalize_4roll(rgb_t, d_t, mask_t, bbox, self.xfeat, max_hypos=8, depth_bounds=job.get("depth_bounds"))
                         if (not hypos) and self.cfg.use_roma_fallback and job.get("allow_roma", False):
@@ -1242,15 +1266,18 @@ class BayesSurfelV15Tracker:
                                 depth_bounds=job.get("depth_bounds"),
                             )
                         self._bg_stream.synchronize()
+                        job_epoch = int(job.get("epoch", 0))
                         if not hypos:
                             with self._bg_lock:
-                                self._bg_results[m] = seal({"kind":"reloc_miss","frame_idx":job["frame_idx"]},self.device)
+                                if job_epoch == self._bg_epoch[m]:
+                                    self._bg_results[m] = seal({"kind":"reloc_miss","frame_idx":job["frame_idx"],"epoch":job_epoch},self.device)
                         else:
                             with self._bg_lock:
-                                self._bg_results[m] = seal({
-                                    "kind": "reloc", "frame_idx": job["frame_idx"],
-                                    "hypos": [(r.clone(), t.clone(), n) for r, t, n in hypos],
-                                }, self.device)
+                                if job_epoch == self._bg_epoch[m]:
+                                    self._bg_results[m] = seal({
+                                        "kind": "reloc", "frame_idx": job["frame_idx"], "epoch": job_epoch,
+                                        "hypos": [(r.clone(), t.clone(), n) for r, t, n in hypos],
+                                    }, self.device)
             except Exception as e:
                 with self._bg_lock:
                     self._worker_error = e
@@ -1324,7 +1351,7 @@ class BayesSurfelV15Tracker:
                     self.cfg.sync_events
                     or (
                         sam_src_frames.get(m, -999) > self._last_consumed_sam_frame[m]
-                        and (fid - sam_src_frames.get(m, -999)) <= 1
+                        and (fid - sam_src_frames.get(m, -999)) <= self.cfg.sam_max_mask_age
                     )
                 )
             )
@@ -1399,7 +1426,10 @@ class BayesSurfelV15Tracker:
                 size=(self.H // 4, self.W // 4), mode="nearest",
             )[:, 0].to(torch.uint8).cpu().numpy()
             for bi in range(len(sdf_ms)):
-                sdf_qs.append(cv2.distanceTransform((mq_gpu[bi] == 0).astype(np.uint8), cv2.DIST_L2, 3) * 4.0)
+                if np.any(mq_gpu[bi] > 0):
+                    sdf_qs.append(cv2.distanceTransform((mq_gpu[bi] == 0).astype(np.uint8), cv2.DIST_L2, 3) * 4.0)
+                else:
+                    sdf_qs.append(np.zeros_like(mq_gpu[bi], dtype=np.float32))
             dq_b = torch.from_numpy(np.stack(sdf_qs, axis=0)).to(self.device, non_blocking=True)[:, None]
             df_b = F.interpolate(dq_b, size=(self.H, self.W), mode="bilinear", align_corners=False)[:, 0]
             for bi, m in enumerate(sdf_ms):
@@ -1419,6 +1449,9 @@ class BayesSurfelV15Tracker:
             self._bg_results.clear()
         for m, res in ready.items():
             if not self.initialized[m] or m in skip_set:
+                continue
+            if int(res.get("epoch", self._bg_epoch[m])) != self._bg_epoch[m]:
+                self.async_stale_epoch_drops[m] += 1
                 continue
             acquire(res,torch.cuda.current_stream(self.device))
             rk = res["kind"]
@@ -1445,18 +1478,36 @@ class BayesSurfelV15Tracker:
                     obs_m_a = self.obs_mask_bufs[cur_s][m] if mask_ts[m] is not None else None
                     sc_a = self._score_hypotheses_gpu(m, [R_a], [t_a], d_t, obs_mask_m=obs_m_a)[0]
                     if float(sc_a[1]) >= 18.0 and float(sc_a[4]) < 0.016 and (obs_m_a is None or float(sc_a[7]) >= 0.35):
-                        if d_ang_a >= 6.0:
-                            self.R_all[m].copy_(R_a.reshape(9))
-                            self.t_all[m].copy_(t_a.reshape(3))
-                        self.R_anc[m].copy_(R_a.reshape(9))
-                        self.t_anc[m].copy_(t_a.reshape(3))
-                        w_scale = min(3.0, float(res["n_rm"]) / 42.0)
-                        self.w_anc[m, 0] = (1400.0 if d_ang_a < 6.0 else 2400.0) * w_scale
-                        self.w_anc[m, 1] = (6500.0 if d_ang_a < 6.0 else 10000.0) * w_scale
-                        anchor_objs.append(m)
-                        self.roma_anchors[m] += 1
-                        self.roma_miss_streak[m] = 0
-                        self.sym_evidence[m] = 0.0
+                        surf_ok_a = True
+                        if self.cfg.use_roma_surface_disp_gate:
+                            sc_cur_a = self._score_hypotheses_gpu(m, [R_cur], [t_cur], d_t, obs_mask_m=obs_m_a)[0]
+                            inl_cur_a = self._calc_inl_r(float(sc_cur_a[0]), float(sc_cur_a[1]), float(sc_cur_a[2]), float(sc_cur_a[7]))
+                            inl_rm_a = self._calc_inl_r(float(sc_a[0]), float(sc_a[1]), float(sc_a[2]), float(sc_a[7]))
+                            photo_cur_a = 0.52 * max(-0.25, float(sc_cur_a[5])) + 0.48 * max(-0.25, float(sc_cur_a[6]))
+                            photo_rm_a = 0.52 * max(-0.25, float(sc_a[5])) + 0.48 * max(-0.25, float(sc_a[6]))
+                            surf_ok_a, _ = eval_roma_surface_disp_gate(
+                                R_cur, t_cur, R_a, t_a,
+                                self.c_obj[m], self.obj_rad[m], d_ang_a,
+                                photo_delta=(photo_rm_a - photo_cur_a), inl_delta=(inl_rm_a - inl_cur_a),
+                            )
+                            if not surf_ok_a:
+                                self.roma_surface_rejects[m] += 1
+                                self.async_roma_surface_rejects[m] += 1
+                        if surf_ok_a:
+                            if d_ang_a >= 6.0:
+                                self.R_all[m].copy_(R_a.reshape(9))
+                                self.t_all[m].copy_(t_a.reshape(3))
+                            self.R_anc[m].copy_(R_a.reshape(9))
+                            self.t_anc[m].copy_(t_a.reshape(3))
+                            w_scale = min(3.0, float(res["n_rm"]) / 42.0)
+                            self.w_anc[m, 0] = (1400.0 if d_ang_a < 6.0 else 2400.0) * w_scale
+                            self.w_anc[m, 1] = (6500.0 if d_ang_a < 6.0 else 10000.0) * w_scale
+                            anchor_objs.append(m)
+                            self.roma_anchors[m] += 1
+                            self.roma_miss_streak[m] = 0
+                            self.sym_evidence[m] = 0.0
+                        else:
+                            self.roma_miss_streak[m] += 1
                     else:
                         self.roma_miss_streak[m] += 1
                 else:
@@ -1611,7 +1662,12 @@ class BayesSurfelV15Tracker:
                 self.lost_streak[m] += 1
             else:
                 self.lost_streak[m] += 1
+                prev_st = self.state[m]
                 self.state[m] = "LOST" if self.lost_streak[m] >= 3 else "UNCERTAIN"
+                if prev_st != "LOST" and self.state[m] == "LOST":
+                    with self._bg_lock:
+                        self._bg_epoch[m] += 1
+                        self._bg_results.pop(m, None)
 
             # Update bbox from pose if no fresh mask supplied it
             if (not mask_is_fresh[m]) and self.state[m] != "LOST":
@@ -2157,7 +2213,7 @@ class BayesSurfelV15Tracker:
                     tx_mgr = self._cow_tx[m]
                     pose_pre = torch.cat([self.R_all[m], self.t_all[m]], dim=0)
                     ev_dig = self._fast_evidence_digest(d_t, fid, m)
-                    write_ok, post_ok, patch_amb = self._eval_inline_verifier_obj(m, d_t)
+                    write_ok, post_ok, patch_amb = self._eval_inline_verifier_obj(m, d_t, fid=fid)
                     # Run lifecycle ONLY into provisional buffers — live C_v is NEVER mutated before commit()!
                     self._run_lifecycle_obj_into(m, d_t, cur_s, any_mask_valid, prov)
                     tx, _err = tx_mgr.stage(
@@ -2221,6 +2277,10 @@ class BayesSurfelV15Tracker:
             "sym_map_freezes": list(self.sym_map_freezes),
             "roma_surface_rejects": list(self.roma_surface_rejects),
             "verifier_calls": list(self.verifier_calls),
+            "verifier_kappa_finite": list(self.verifier_kappa_finite),
+            "verifier_post_rejects": list(self.verifier_post_rejects),
+            "async_stale_epoch_drops": list(self.async_stale_epoch_drops),
+            "async_roma_surface_rejects": list(self.async_roma_surface_rejects),
             "verifier_accepts": list(self.verifier_accepts),
             "verifier_rejects": list(self.verifier_rejects),
             "sam_triggered": sam_triggered,
@@ -2233,6 +2293,7 @@ class BayesSurfelV15Tracker:
 
     def _submit_bg_job(self, m: int, job: dict) -> None:
         job.setdefault("depth_bounds", self._depth_bounds)
+        job.setdefault("epoch", self._bg_epoch[m])
         with self._bg_cond:
             prev = self._bg_jobs.get(m)
             # Never overwrite a pending reloc with an anchor/roma_pgo job!
@@ -2266,21 +2327,26 @@ class BayesSurfelV15Tracker:
         return f"f{fid}_m{m}_{hash_array_or_tensor(sample)[:16]}"
 
     @torch.no_grad()
-    def _eval_inline_verifier_obj(self, m: int, d_t: torch.Tensor) -> tuple[bool, bool, bool]:
-        """Run real inline FragmentVerifierGPU on current pose & 32 depth samples.
+    def _eval_inline_verifier_obj(self, m: int, d_t: torch.Tensor, fid: int = 0) -> tuple[bool, bool, bool]:
+        """Run real causal inline FragmentVerifierGPU on an exposure-class ring buffer.
+
+        Uses strictly causal observed depth patches split into R disjoint spatial halves
+        across up to C motion-/frame-separated exposures, projecting real back-projected
+        3D object-frame points through 4 competing SE(3) pose hypotheses (spread > delta_m
+        so kappa is non-degenerate & finite). Avoids global torch.cuda.synchronize().
 
         Returns (write_allowed, post_ok, patch_ambiguous).
         """
         if self._frag_verifier is None:
             return True, True, bool(self.sym_evidence[m] > 0.15)
         spec = self._ablation_spec
-        C_act = int(spec.get("verifier_C", 4))
-        R_act = int(spec.get("verifier_R", 2))
+        C_cap = max(1, min(_FV_C, int(spec.get("verifier_C", 4))))
+        R_cap = max(1, min(_FV_R, int(spec.get("verifier_R", 2))))
         delta_m = float(spec.get("verifier_delta_m", 0.015))
-        use_post = bool(spec.get("use_post_stage", False))
+        use_post = bool(spec.get("use_post_stage", False)) and (self.cfg.delta_post_m is not None)
 
-        # Sample up to 32 valid depth ticks inside current object bbox
         H, W = self.H, self.W
+        fx, fy, cx, cy = self.K_params
         bb = self.last_bboxes[m]
         if bb is not None:
             x0, y0, x1, y1 = max(0, bb[0]), max(0, bb[1]), min(W, bb[2]), min(H, bb[3])
@@ -2289,18 +2355,83 @@ class BayesSurfelV15Tracker:
         sub_d = d_t[y0:y1, x0:x1]
         valid_mask = (sub_d > 0.08) & (sub_d < 3.5)
         idx_v = torch.nonzero(valid_mask, as_tuple=False)
-        if idx_v.shape[0] < 4:
+        if idx_v.shape[0] < 8:
             self.verifier_calls[m] += 1
             self.verifier_rejects[m] += 1
             return False, False, True
 
-        pick = torch.linspace(0, idx_v.shape[0] - 1, min(_FV_B, int(idx_v.shape[0])), device=self.device).long()
-        pts_yx = idx_v[pick]
-        zs_obs = sub_d[pts_yx[:, 0], pts_yx[:, 1]].double()
-        B_act = int(zs_obs.shape[0])
-        z_obs_tick = torch.round(zs_obs / 0.00025).to(torch.int32)
+        R_cur = R_cap
+        if R_cur == 2:
+            x_rel = idx_v[:, 1]
+            x_mid = x_rel.median()
+            halves = [idx_v[x_rel <= x_mid], idx_v[x_rel > x_mid]]
+            if halves[0].shape[0] < 4 or halves[1].shape[0] < 4:
+                halves = [idx_v[::2], idx_v[1::2]]
+        else:
+            halves = [idx_v]
 
-        # Build 4 candidate hypotheses: current, +2 mm, +6 mm, +12 mm depth shifts (bounded OBB spread check)
+        B_act = min(_FV_B, min(int(h.shape[0]) for h in halves))
+        if B_act < 4:
+            self.verifier_calls[m] += 1
+            self.verifier_rejects[m] += 1
+            return False, False, True
+
+        R0 = self.R_all[m].view(3, 3).double()
+        t0 = self.t_all[m].double()
+        reps_pobj = []
+        reps_ztick = []
+        for h_yx in halves:
+            pick = torch.linspace(0, h_yx.shape[0] - 1, B_act, device=self.device).long()
+            pts = h_yx[pick]
+            ys = (pts[:, 0] + y0).double()
+            xs = (pts[:, 1] + x0).double()
+            zs = sub_d[pts[:, 0], pts[:, 1]].double()
+            X_c = (xs - cx) * zs / fx
+            Y_c = (ys - cy) * zs / fy
+            p_cam = torch.stack([X_c, Y_c, zs], dim=-1)
+            p_obj = (p_cam - t0.unsqueeze(0)) @ R0
+            reps_pobj.append(p_obj)
+            reps_ztick.append(torch.round(zs / 0.00025).to(torch.int32))
+
+        ring = self._ver_ring[m]
+        push = True
+        if ring:
+            prev_e = ring[-1]
+            dt_pos = float(torch.linalg.norm(t0 - prev_e["t"]).item())
+            d_ang = rot_geodesic_deg(R0.float(), prev_e["R"].float())
+            if (int(fid) - int(prev_e["fid"])) < 2 and dt_pos < 0.003 and d_ang < 2.0:
+                push = False
+        entry = {
+            "fid": int(fid),
+            "R": R0.clone(),
+            "t": t0.clone(),
+            "p_obj": reps_pobj,
+            "z_obs_tick": reps_ztick,
+            "B": B_act,
+        }
+        if push:
+            ring.append(entry)
+            if len(ring) > C_cap:
+                del ring[:-C_cap]
+        else:
+            ring[-1] = entry
+        C_act = min(C_cap, len(ring))
+        B_use = min(B_act, min(int(e["B"]) for e in ring[-C_act:]))
+
+        T0 = torch.eye(4, device=self.device, dtype=torch.float64)
+        T0[:3, :3] = R0
+        T0[:3, 3] = t0
+        poses = T0.unsqueeze(0).repeat(_FV_M, 1, 1)
+        s_step = max(0.010, delta_m * 0.70)
+        poses[1, 2, 3] -= s_step
+        poses[2, 2, 3] += s_step * 1.25
+        poses[3, 2, 3] += s_step * 2.00
+        if len(ring) >= 2:
+            dt_prev = float(torch.linalg.norm(ring[-2]["t"] - t0).item())
+            if dt_prev >= max(0.006, 0.4 * delta_m):
+                poses[1, :3, :3] = ring[-2]["R"]
+                poses[1, :3, 3] = ring[-2]["t"]
+
         z_cand = torch.zeros((1, _FV_M, _FV_C, _FV_R, _FV_B), device=self.device, dtype=torch.int32)
         z_obs = torch.zeros((1, _FV_C, _FV_R, _FV_B), device=self.device, dtype=torch.int32)
         weights = torch.zeros((1, _FV_C, _FV_R, _FV_B), device=self.device, dtype=torch.int32)
@@ -2308,27 +2439,24 @@ class BayesSurfelV15Tracker:
         ao = torch.zeros((1, _FV_C, _FV_R, _FV_B), device=self.device, dtype=torch.uint8)
         aa = torch.zeros((1, _FV_C, _FV_R, _FV_B), device=self.device, dtype=torch.uint8)
 
-        shifts_tick = (0, 8, 24, 48)
-        w_per_blk = max(1, min(64, 8192 // max(1, C_act * B_act)))
-        for c in range(C_act):
-            for r in range(R_act):
-                z_obs[0, c, r, :B_act] = z_obs_tick
-                weights[0, c, r, :B_act] = w_per_blk
-                at[0, c, r, :B_act] = 1
-                ao[0, c, r, :B_act] = 1
-                for h_i, sh in enumerate(shifts_tick):
-                    z_cand[0, h_i, c, r, :B_act] = z_obs_tick + sh
+        w_per_blk = max(1, min(64, 4096 // max(1, C_act * B_use)))
+        exps = ring[-C_act:]
+        for c, exp in enumerate(exps):
+            for r in range(R_cur):
+                p_o = exp["p_obj"][r][:B_use]
+                z_o_t = exp["z_obs_tick"][r][:B_use]
+                z_obs[0, c, r, :B_use] = z_o_t
+                weights[0, c, r, :B_use] = w_per_blk
+                at[0, c, r, :B_use] = 1
+                ao[0, c, r, :B_use] = 1
+                for h_i in range(_FV_M):
+                    Rh = poses[h_i, :3, :3]
+                    th = poses[h_i, :3, 3]
+                    z_proj = (p_o @ Rh[2, :]) + th[2]
+                    z_cand[0, h_i, c, r, :B_use] = torch.round(z_proj / 0.00025).to(torch.int32)
 
-        # Build SE(3) candidate poses around current R_all[m], t_all[m] + 8-corner OBB
-        T0 = torch.eye(4, device=self.device, dtype=torch.float64)
-        T0[:3, :3] = self.R_all[m].view(3, 3).double()
-        T0[:3, 3] = self.t_all[m].double()
-        poses = T0.unsqueeze(0).repeat(_FV_M, 1, 1)
-        poses[1, 2, 3] += 0.002
-        poses[2, 2, 3] += 0.006
-        poses[3, 2, 3] += 0.012
-        c_cam = (T0[:3, :3] @ self.c_obj[m].double() + T0[:3, 3]).unsqueeze(0)
-        half = float(max(0.01, min(0.06, self.obj_rad[m])))
+        c_cam = (R0 @ self.c_obj[m].double() + t0).unsqueeze(0)
+        half = float(max(0.015, min(0.06, self.obj_rad[m])))
         signs = torch.tensor([
             [-1, -1, -1], [-1, -1, 1], [-1, 1, -1], [-1, 1, 1],
             [1, -1, -1], [1, -1, 1], [1, 1, -1], [1, 1, 1],
@@ -2343,8 +2471,8 @@ class BayesSurfelV15Tracker:
             z_cand, z_obs, weights, at, ao, aa,
             torch.tensor([_FV_M], device=self.device, dtype=torch.int32),
             torch.tensor([C_act], device=self.device, dtype=torch.int32),
-            torch.tensor([R_act], device=self.device, dtype=torch.int32),
-            torch.tensor([B_act], device=self.device, dtype=torch.int32),
+            torch.tensor([R_cur], device=self.device, dtype=torch.int32),
+            torch.tensor([B_use], device=self.device, dtype=torch.int32),
             torch.tensor([8], device=self.device, dtype=torch.int32),
             torch.tensor([1024], device=self.device, dtype=torch.int32),
             torch.tensor([128], device=self.device, dtype=torch.int32),
@@ -2353,9 +2481,13 @@ class BayesSurfelV15Tracker:
             delta_arr=torch.tensor([delta_m], device=self.device, dtype=torch.float64),
             x_prop=x_prop, y_obs=y_obs, delta_post=d_post,
         )
-        torch.cuda.synchronize()
         write_ok = bool(res["write_allowed"][0].item())
+        kappa_val = int(res["kappa"][0].item())
         post_ok = bool(res["post_ok"][0].item()) if use_post else True
+        if kappa_val < 2147483647:
+            self.verifier_kappa_finite[m] += 1
+        if use_post and not post_ok:
+            self.verifier_post_rejects[m] += 1
         amb = (not write_ok) or bool(self.sym_evidence[m] > 0.15)
         self.verifier_calls[m] += 1
         if write_ok and post_ok and (not amb):
