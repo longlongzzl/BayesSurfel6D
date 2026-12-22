@@ -7,8 +7,8 @@ Standalone codebase for **BayesSurfel-6D**: probabilistic surfel-based 6-DoF obj
 - `bayessurfel/` — Core Lie-group math (`lie.py`), epistemic surfel pool (`surfel_pool.py`), layered EM / CUDA tracking kernels, online relocalization helpers, and pure-CPU geometric verification modules (`fragment_*.py`).
 - `bayessurfel_v15/` — Asynchronous 30 Hz CUDA tracker pipeline (`cuda_v15.py`, `tracker_v15.py`, `stream_handoff.py`, `fast_sam2.py`, `fast_roma.py`, `kf_pgo.py`, `depth_bounds.py`).
 - `metric_init/` — Metric initialization helpers.
-- `benchmarks/` — Evaluation scripts, replay/determinism harnesses, external dataset adapters, causal Point2Pose wrapper, cross-tracker verification, Isaac Sim 5.1 photorealistic simulation (clearly labeled SIMULATION), GPU verifier benchmarks, and pure-CPU fragment tests.
-- `tests/` — Math, P0, adversarial, and Phase-2 (determinism, scheduler, dominance DP, survivor expansion, patch spread, CoW transaction) regression suites.
+- `benchmarks/` — Evaluation scripts and pure-CPU fragment verification tests (`test_fragment_verify.py`, `test_fragment_consistency.py`, `test_fragment_consistency_adv.py`).
+- `tests/` — Math, P0, and adversarial regression suites.
 
 ## External Resources
 

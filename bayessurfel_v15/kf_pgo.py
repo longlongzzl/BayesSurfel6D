@@ -545,3 +545,270 @@ class ObjectKeyframeBankV15:
                 break
         hypos.sort(key=lambda x: -x[2])
         return hypos[:6]
+
+
+# =========================================================================
+# BayesSurfel-vNext V2: Compact Per-Object FP16 XFeat Keyframe Bank
+# =========================================================================
+@dataclass
+class CompactKFEntryV2:
+    kf_id: int
+    frame_idx: int
+    R_kf: torch.Tensor      # (3, 3) float32
+    t_kf: torch.Tensor      # (3,)   float32
+    p3_obj: torch.Tensor    # (M, 3) float32 canonical points
+    n_obj: torch.Tensor     # (M, 3) float32 canonical normals
+    uv: torch.Tensor        # (M, 2) float32 KF image coords
+    des_fp16: torch.Tensor  # (M, 64) float16 L2-normalized XFeat descriptors
+    sigma_z: torch.Tensor   # (M,)   float32 clean-lift depth sigma
+    cell_ids: torch.Tensor  # (M,)   int64 4x4 cell IDs
+    is_kf0: bool = False
+
+
+class CompactXFeatKFBankV2:
+    """Compact FP16 XFeat KF bank: immutable KF0 + <=12 session KFs (<=256 pts/KF, deterministic eviction)."""
+
+    def __init__(
+        self,
+        obj_id: int,
+        max_session_kfs: int = 12,
+        max_pts_per_kf: int = 256,
+        min_angle_deg: float = 15.0,
+        cooldown_frames: int = 4,
+    ) -> None:
+        self.obj_id = int(obj_id)
+        self.max_session_kfs = int(max_session_kfs)
+        self.max_pts_per_kf = int(max_pts_per_kf)
+        self.min_angle_deg = float(min_angle_deg)
+        self.cooldown_frames = int(cooldown_frames)
+        self.kfs: List[CompactKFEntryV2] = []
+        self._next_kf_id: int = 0
+        self._healthy_streak: int = 0
+        self._last_mint_fid: int = -999
+
+    def memory_bytes(self) -> int:
+        tot = 0
+        for kf in self.kfs:
+            tot += kf.des_fp16.numel() * kf.des_fp16.element_size()
+            tot += kf.p3_obj.numel() * kf.p3_obj.element_size()
+            tot += kf.n_obj.numel() * kf.n_obj.element_size()
+        return int(tot)
+
+    @torch.no_grad()
+    def init_kf0(
+        self,
+        frame_idx: int,
+        R_kf: torch.Tensor,
+        t_kf: torch.Tensor,
+        p3_obj: torch.Tensor,
+        n_obj: torch.Tensor,
+        uv: torch.Tensor,
+        des_fp32: torch.Tensor,
+        sigma_z: torch.Tensor,
+        cell_ids: torch.Tensor,
+    ) -> None:
+        M = min(self.max_pts_per_kf, int(p3_obj.shape[0]))
+        if M < 4:
+            return
+        des_n = F.normalize(des_fp32[:M].float(), dim=-1).half().contiguous()
+        entry = CompactKFEntryV2(
+            kf_id=0, frame_idx=int(frame_idx),
+            R_kf=R_kf.detach().float().clone(), t_kf=t_kf.detach().float().clone(),
+            p3_obj=p3_obj[:M].detach().float().contiguous(),
+            n_obj=n_obj[:M].detach().float().contiguous(),
+            uv=uv[:M].detach().float().contiguous(),
+            des_fp16=des_n,
+            sigma_z=sigma_z[:M].detach().float().contiguous(),
+            cell_ids=cell_ids[:M].detach().long().contiguous(),
+            is_kf0=True,
+        )
+        self.kfs = [entry]
+        self._next_kf_id = 1
+        self._healthy_streak = 0
+        self._last_mint_fid = int(frame_idx)
+
+    @torch.no_grad()
+    def maybe_admit(
+        self,
+        frame_idx: int,
+        state: str,
+        n_tight: int,
+        inlier_ratio: float,
+        occ_ratio: float,
+        mean_dz_mm: float,
+        R_kf: torch.Tensor,
+        t_kf: torch.Tensor,
+        p3_obj: torch.Tensor,
+        n_obj: torch.Tensor,
+        uv: torch.Tensor,
+        des_fp32: torch.Tensor,
+        sigma_z: torch.Tensor,
+        cell_ids: torch.Tensor,
+    ) -> bool:
+        """Strictly deterministic KF admission per blueprint §3.2 (healthy locked frames only)."""
+        healthy = (
+            state == "LOCKED"
+            and n_tight >= 48
+            and inlier_ratio >= 0.62
+            and occ_ratio <= 0.20
+            and mean_dz_mm <= 7.5
+            and int(p3_obj.shape[0]) >= 24
+        )
+        if not healthy:
+            self._healthy_streak = 0
+            return False
+        self._healthy_streak += 1
+        if self._healthy_streak < 2:
+            return False
+        if (int(frame_idx) - self._last_mint_fid) < self.cooldown_frames:
+            return False
+        if not self.kfs:
+            self.init_kf0(frame_idx, R_kf, t_kf, p3_obj, n_obj, uv, des_fp32, sigma_z, cell_ids)
+            return True
+        # View novelty >= 15 deg from all existing KFs
+        min_ang = min(rot_geodesic_deg(R_kf, kf.R_kf) for kf in self.kfs)
+        if min_ang < self.min_angle_deg:
+            return False
+
+        # Deterministic eviction if session KF limit reached (never evict KF0!)
+        sess = [i for i, kf in enumerate(self.kfs) if not kf.is_kf0]
+        if len(sess) >= self.max_session_kfs:
+            best_ev = sess[0]
+            best_sep = 1e9
+            for idx_i in sess:
+                sep = min(
+                    rot_geodesic_deg(self.kfs[idx_i].R_kf, self.kfs[j].R_kf)
+                    for j in range(len(self.kfs)) if j != idx_i
+                )
+                if sep < best_sep - 1e-6:
+                    best_sep = sep
+                    best_ev = idx_i
+            del self.kfs[best_ev]
+
+        M = min(self.max_pts_per_kf, int(p3_obj.shape[0]))
+        des_n = F.normalize(des_fp32[:M].float(), dim=-1).half().contiguous()
+        self.kfs.append(CompactKFEntryV2(
+            kf_id=self._next_kf_id, frame_idx=int(frame_idx),
+            R_kf=R_kf.detach().float().clone(), t_kf=t_kf.detach().float().clone(),
+            p3_obj=p3_obj[:M].detach().float().contiguous(),
+            n_obj=n_obj[:M].detach().float().contiguous(),
+            uv=uv[:M].detach().float().contiguous(),
+            des_fp16=des_n,
+            sigma_z=sigma_z[:M].detach().float().contiguous(),
+            cell_ids=cell_ids[:M].detach().long().contiguous(),
+            is_kf0=False,
+        ))
+        self._next_kf_id += 1
+        self._last_mint_fid = int(frame_idx)
+        return True
+
+    @torch.no_grad()
+    def query_xfeat_matches_v2(
+        self,
+        R_cur: torch.Tensor,
+        t_cur: torch.Tensor,
+        q_xy: torch.Tensor,
+        q_des: torch.Tensor,
+        q_p3: torch.Tensor,
+        q_zok: torch.Tensor,
+        q_sigz: torch.Tensor,
+        K_params: Tuple[float, float, float, float],
+        *,
+        max_kfs: int = 3,
+        max_matches: int = 192,
+        cos_min: float = 0.74,
+        max_reproj_px: float = 14.0,
+        max_z_err_m: float = 0.035,
+        crop_scale: float = 1.0,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Query top-<=3 nearest-view FP16 KFs -> deduplicated FP32 correspondence rows for V2 solver.
+
+        Returns (p3_obj, uv_q, qz, z_ok, sig_u, sig_d, n_kf_cells).
+        """
+        dev = q_xy.device
+        def _empty():
+            return (
+                torch.empty((0, 3), device=dev, dtype=torch.float32),
+                torch.empty((0, 2), device=dev, dtype=torch.float32),
+                torch.empty((0,), device=dev, dtype=torch.float32),
+                torch.empty((0,), device=dev, dtype=torch.uint8),
+                torch.empty((0,), device=dev, dtype=torch.float32),
+                torch.empty((0,), device=dev, dtype=torch.float32),
+                0,
+            )
+        if not self.kfs or q_xy.shape[0] < 4:
+            return _empty()
+
+        # Select top-<=max_kfs nearest views (deterministic tie-break by kf_id)
+        ranked = sorted(self.kfs, key=lambda kf: (rot_geodesic_deg(R_cur, kf.R_kf), kf.kf_id))[:max_kfs]
+        dq_n = F.normalize(q_des.float(), dim=-1)
+        fx, fy, cx, cy = [float(v) for v in K_params]
+        sig_u_base = float(1.7 * max(1.0, crop_scale))
+
+        p3_parts, uv_parts, qz_parts, zok_parts, sd_parts, cid_parts, sc_parts = [], [], [], [], [], [], []
+        for kf in ranked:
+            ds_n = kf.des_fp16.float().to(dev)
+            if ds_n.shape[0] < 4:
+                continue
+            sim = ds_n @ dq_n.T
+            j_best = torch.argmax(sim, dim=1)
+            i_back = torch.argmax(sim, dim=0)
+            i_ar = torch.arange(ds_n.shape[0], device=dev)
+            c1 = sim[i_ar, j_best]
+            mut = (i_back[j_best] == i_ar) & (c1 >= float(cos_min))
+            if not bool(mut.any()):
+                continue
+            si = i_ar[mut]
+            qj = j_best[mut]
+            cs = c1[mut]
+            p3o = kf.p3_obj[si].to(dev)
+            uvq = q_xy[qj].float()
+            zok = q_zok[qj].bool()
+            qz = q_p3[qj, 2].float()
+            # Geometric consistency check relative to current seed pose (reject wild outliers early!)
+            pc = p3o @ R_cur.T + t_cur[None, :]
+            pz_ok = pc[:, 2] >= 0.08
+            zc = pc[:, 2].clamp(min=1e-4)
+            u_pr = fx * pc[:, 0] / zc + cx
+            v_pr = fy * pc[:, 1] / zc + cy
+            r2d = torch.hypot(u_pr - uvq[:, 0], v_pr - uvq[:, 1])
+            dz_ok = (~zok) | ((pc[:, 2] - qz).abs() <= float(max_z_err_m))
+            keep = pz_ok & (r2d <= float(max_reproj_px)) & dz_ok
+            if not bool(keep.any()):
+                continue
+            p3o = p3o[keep]; uvq = uvq[keep]; zok = zok[keep]; qz = qz[keep]; cs = cs[keep]
+            sig_src = kf.sigma_z[si[keep]].to(dev)
+            sig_obs = q_sigz[qj[keep]].float()
+            sd = torch.sqrt(sig_src * sig_src + sig_obs * sig_obs + 0.002 * 0.002)
+            p3_parts.append(p3o); uv_parts.append(uvq); qz_parts.append(qz)
+            zok_parts.append(zok.to(torch.uint8)); sd_parts.append(sd)
+            cid_parts.append(kf.cell_ids[si[keep]].to(dev)); sc_parts.append(cs)
+
+        if not p3_parts:
+            return _empty()
+        p3_all = torch.cat(p3_parts, dim=0)
+        uv_all = torch.cat(uv_parts, dim=0)
+        qz_all = torch.cat(qz_parts, dim=0)
+        zok_all = torch.cat(zok_parts, dim=0)
+        sd_all = torch.cat(sd_parts, dim=0)
+        cid_all = torch.cat(cid_parts, dim=0)
+        sc_all = torch.cat(sc_parts, dim=0)
+
+        # Deterministic score-sorted dedup (3mm / 2px)
+        order = torch.argsort(sc_all, descending=True, stable=True)
+        p3_all = p3_all[order]; uv_all = uv_all[order]; qz_all = qz_all[order]
+        zok_all = zok_all[order]; sd_all = sd_all[order]; cid_all = cid_all[order]
+        if p3_all.shape[0] > 1:
+            d2_m = ((p3_all[:, None, :] - p3_all[None, :, :]) ** 2).sum(dim=-1)
+            d2_p = ((uv_all[:, None, :] - uv_all[None, :, :]) ** 2).sum(dim=-1)
+            earlier = torch.triu(torch.ones((p3_all.shape[0], p3_all.shape[0]), device=dev, dtype=torch.bool), diagonal=1)
+            sup = (((d2_m < 0.003 * 0.003) | (d2_p < 2.0 * 2.0)) & earlier).any(dim=0)
+            kp = ~sup
+            p3_all = p3_all[kp]; uv_all = uv_all[kp]; qz_all = qz_all[kp]
+            zok_all = zok_all[kp]; sd_all = sd_all[kp]; cid_all = cid_all[kp]
+        M = min(int(max_matches), int(p3_all.shape[0]))
+        p3_all = p3_all[:M]; uv_all = uv_all[:M]; qz_all = qz_all[:M]
+        zok_all = zok_all[:M]; sd_all = sd_all[:M]; cid_all = cid_all[:M]
+        su_all = torch.full((M,), sig_u_base, device=dev, dtype=torch.float32)
+        n_cells = int(torch.unique(cid_all).numel()) if M > 0 else 0
+        return p3_all, uv_all, qz_all, zok_all, su_all, sd_all, n_cells
