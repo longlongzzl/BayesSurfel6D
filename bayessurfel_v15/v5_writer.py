@@ -217,7 +217,7 @@ class V5OrderedDurableWriter:
         ok_tx, rsn_tx = tx_mgr.commit(
             tx,
             current_frame=pkt.frame_id,
-            expected_evidence_digest=pkt.evidence_digest,
+            expected_evidence_digest=ev_dig,
             final_pose=pkt.pose_snap,
         )
         with self._cond:

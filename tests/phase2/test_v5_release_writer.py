@@ -364,3 +364,27 @@ def test_delayed_large_jump_guard_vs_lost_reloc():
         transport_reason=rsn, quarantine_enabled=True, is_lost=True,
     )
     assert d_v5a.action == "quarantine_log_only" and d_v5a.reason == "v5a_quarantine_reloc"
+
+
+def test_off_fg_empty_evidence_digest_with_depth_snap_commits():
+    arr = np.zeros((4, 3), dtype=np.float32)
+    dep = np.full((8, 8), 0.5, dtype=np.float32)
+    pose = np.eye(4, dtype=np.float32)
+    pose_snap = pose
+    w = V5OrderedDurableWriter(1, async_mode=False)
+    w.init_store(0, {"mu": arr}, "obj0_canon")
+    res_q = w.enqueue(
+        frame_id=1, slot=0, kind="write",
+        evidence_digest="",  # matches d3-cut3 off-FG digest computation
+        pose_snap=pose_snap,
+        delta={"mu": arr + 0.01},
+        verifier_passed=True, patch_ambiguous=False,
+        policy="ordinary",
+        depth_snap=dep, pre_cloned_depth=True,
+    )
+    assert res_q[0] is True
+    outcomes = w.drain()
+    w.close()
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "commit", f"unexpected outcome: {outcomes[0]}"
+    assert w.commits[0] == 1 and w.vetoes[0] == 0
